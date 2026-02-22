@@ -624,6 +624,28 @@ func parseHRMOSDetail(doc *goquery.Document, pageURL string) []JobListing {
 		applyHRMOSSection(&job, heading, content)
 	})
 
+	// Parse table th/td pairs in HRMOS description sections (e.g., densotechno)
+	doc.Find(".pg-descriptions table, .pg-markdown table, .jsc-markdown-text table").Each(func(_ int, tbl *goquery.Selection) {
+		tbl.Find("tr").Each(func(_ int, tr *goquery.Selection) {
+			th := tr.Find("th").First()
+			td := tr.Find("td").First()
+			if th.Length() == 0 || td.Length() == 0 {
+				return
+			}
+			label := cleanText(th.Text())
+			// Convert <br> and <pre> to newlines for readability
+			tdHTML, _ := td.Html()
+			tdHTML = strings.ReplaceAll(tdHTML, "<br/>", "\n")
+			tdHTML = strings.ReplaceAll(tdHTML, "<br>", "\n")
+			tdHTML = strings.ReplaceAll(tdHTML, "<br />", "\n")
+			value := cleanText(stripHTML(tdHTML))
+			if label == "" || value == "" {
+				return
+			}
+			applyHRMOSTableField(&job, label, value)
+		})
+	})
+
 	if len(job.RawFields) == 0 {
 		job.RawFields = nil
 	}
@@ -713,6 +735,37 @@ func applyHRMOSSection(job *JobListing, heading, content string) {
 			job.RawFields = make(map[string]string)
 		}
 		job.RawFields[heading] = content
+	}
+}
+
+// applyHRMOSTableField maps HRMOS table th/td pairs to job fields.
+func applyHRMOSTableField(job *JobListing, label, value string) {
+	switch {
+	case containsAny(label, "応募資格"):
+		job.Requirements = appendValue(job.Requirements, value)
+	case containsAny(label, "給与"):
+		if job.Salary == "" {
+			job.Salary = value
+		}
+	case containsAny(label, "勤務地"):
+		if job.Location == "" || job.Location == "地図で確認" {
+			job.Location = value
+		}
+	case containsAny(label, "雇用形態"):
+		if job.EmploymentType == "" {
+			job.EmploymentType = value
+		}
+	case containsAny(label, "職種", "募集ポジション"):
+		if job.Department == "" {
+			job.Department = value
+		}
+	case containsAny(label, "契約期間", "加入保険", "受動喫煙"):
+		// Skip less important fields
+	default:
+		if job.RawFields == nil {
+			job.RawFields = make(map[string]string)
+		}
+		job.RawFields[label] = value
 	}
 }
 
