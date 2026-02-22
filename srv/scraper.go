@@ -59,6 +59,7 @@ const (
 	platformJPosting         platform = "jposting"
 	platformDensoCreate      platform = "densocreate"
 	platformAisinSoftware    platform = "aisinsoftware"
+	platformToyotaKyushu     platform = "toyota-kyushu"
 	platformGeneric          platform = "generic"
 )
 
@@ -76,6 +77,8 @@ func detectPlatform(rawURL string) platform {
 		return platformGreenhouse
 	case strings.Contains(rawURL, "toyotaconnected.co.jp/career"):
 		return platformToyotaConnected
+	case strings.Contains(rawURL, "toyota-kyushu.com") && strings.Contains(rawURL, "career"):
+		return platformToyotaKyushu
 	case strings.Contains(rawURL, "jposting.net"):
 		return platformJPosting
 	case strings.Contains(rawURL, "denso-create.jp/recruit"):
@@ -1743,6 +1746,80 @@ func applyToyotaConnectedField(job *JobListing, label, value string) {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Toyota Kyushu (toyota-kyushu.com/recruit/careers.html)
+// Single page: h4 = job title, followed by table with 3 rows
+// (主な業務内容 / 必要資格・経験 / 勤務地)
+// h3 = category (事務系・技術系 / 技能系)
+// ---------------------------------------------------------------------------
+
+func scrapeToyotaKyushu(doc *goquery.Document, pageURL string) []JobListing {
+	var jobs []JobListing
+	currentCategory := ""
+	waitingForTable := false // true after h4 is seen, before its table
+
+	// Iterate over h3, h4, and table elements in document order
+	doc.Find("h3, h4, table").Each(func(_ int, el *goquery.Selection) {
+		switch goquery.NodeName(el) {
+		case "h3":
+			text := cleanText(el.Text())
+			if containsAny(text, "募集業務", "募集職種") {
+				currentCategory = text
+			}
+			waitingForTable = false
+		case "h4":
+			title := cleanText(el.Text())
+			if title == "" {
+				return
+			}
+			job := JobListing{
+				Title:      title,
+				Department: currentCategory,
+				URL:        pageURL,
+			}
+			jobs = append(jobs, job)
+			waitingForTable = true
+		case "table":
+			if !waitingForTable || len(jobs) == 0 {
+				return
+			}
+			waitingForTable = false
+			job := &jobs[len(jobs)-1]
+			el.Find("tr").Each(func(_ int, tr *goquery.Selection) {
+				th := tr.Find("th").First()
+				td := tr.Find("td").First()
+				if th.Length() == 0 || td.Length() == 0 {
+					return
+				}
+				label := cleanText(th.Text())
+				tdHTML, _ := td.Html()
+				tdHTML = strings.ReplaceAll(tdHTML, "<br/>", "\n")
+				tdHTML = strings.ReplaceAll(tdHTML, "<br>", "\n")
+				tdHTML = strings.ReplaceAll(tdHTML, "<br />", "\n")
+				value := cleanText(stripHTML(tdHTML))
+
+				switch {
+				case containsAny(label, "業務内容"):
+					job.Description = value
+				case containsAny(label, "資格", "経験", "応募"):
+					job.Requirements = value
+				case containsAny(label, "勤務地"):
+					job.Location = value
+				default:
+					if job.RawFields == nil {
+						job.RawFields = make(map[string]string)
+					}
+					job.RawFields[label] = value
+				}
+			})
+		}
+	})
+
+	slog.Info("toyota-kyushu: parsed jobs", "count", len(jobs))
+	return jobs
+}
+
+// ---------------------------------------------------------------------------
 // JPosting (jsd.jposting.net) — Toyota Systems, Daihatsu, etc.
 // ---------------------------------------------------------------------------
 
@@ -2459,6 +2536,8 @@ func ScrapeCareerPage(targetURL string) (*ScrapeResult, error) {
 		jobs = scrapeGreenhouse(client, doc, targetURL)
 	case platformToyotaConnected:
 		jobs = scrapeToyotaConnected(client, doc, targetURL)
+	case platformToyotaKyushu:
+		jobs = scrapeToyotaKyushu(doc, targetURL)
 	case platformJPosting:
 		jobs = scrapeJPosting(client, targetURL)
 	case platformDensoCreate:
