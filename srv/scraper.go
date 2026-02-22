@@ -603,32 +603,138 @@ func parseHRMOSDetail(doc *goquery.Document, pageURL string) []JobListing {
 }
 
 // --- SNAR -----------------------------------------------------------------
+//
+// SNAR (snar.jp) is a Japanese ATS built on ASP.NET WebForms.
+// The job list page uses repeater controls with IDs like:
+//   rpt_GroupItem_customBg_{N}  — outer container
+//   rpt_GroupItem_lkb_Title_{N} — title link inside <h3 class="tit">
+//   <p>                         — job description
+//   <dl class="guidelines">     — field pairs (職種, 勤務地, etc.)
+//   <ul class="tag"> > <li> > <a> — tag labels
+// Detail pages are loaded via __doPostBack (AJAX), so we parse the list page directly.
 
 func scrapeSNAR(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
+	// Try SNAR repeater-based list first.
+	if jobs := parseSNARRepeater(doc, pageURL); len(jobs) > 0 {
+		return jobs
+	}
+
+	// JSON-LD fallback.
 	if jobs := parseJSONLD(doc, pageURL); len(jobs) > 0 {
 		return jobs
 	}
 
-	// Check for list page.
-	links := collectJobLinks(doc, pageURL, []string{
-		`.recruit-list a`,
-		`.job-item a`,
-		`a[href*="detail"]`,
-		`a[href*="job"]`,
-	})
-	if len(links) > 0 {
-		return fetchDetailPages(client, links, parseSNARDetail)
-	}
-
-	return parseSNARDetail(doc, pageURL)
+	// Generic fallback for non-standard SNAR pages.
+	return parseSNARGeneric(client, doc, pageURL)
 }
 
-func parseSNARDetail(doc *goquery.Document, pageURL string) []JobListing {
-	if jobs := parseJSONLD(doc, pageURL); len(jobs) > 0 {
-		return jobs
-	}
+func parseSNARRepeater(doc *goquery.Document, pageURL string) []JobListing {
+	var jobs []JobListing
 
-	// SNAR often uses dt/dd pairs.
+	// Each job item container
+	doc.Find(`div[id^="rpt_GroupItem_customBg_"]`).Each(func(i int, block *goquery.Selection) {
+		job := JobListing{URL: pageURL, RawFields: make(map[string]string)}
+
+		// Title from h3.tit > a
+		job.Title = cleanText(block.Find("h3.tit a").First().Text())
+		if job.Title == "" {
+			job.Title = cleanText(block.Find("h3.tit").First().Text())
+		}
+		if job.Title == "" {
+			job.Title = cleanText(block.Find("h3").First().Text())
+		}
+
+		// Description from <p> inside .contents
+		block.Find(".contents > p, div[id*='div_contents'] > p").Each(func(_ int, p *goquery.Selection) {
+			text := cleanText(p.Text())
+			if text != "" && job.Description == "" {
+				job.Description = text
+			}
+		})
+
+		// Fields from dl.guidelines
+		block.Find("dl.guidelines, dl").Each(func(_ int, dl *goquery.Selection) {
+			currentLabel := ""
+			dl.Children().Each(func(_ int, child *goquery.Selection) {
+				if child.Is("dt") {
+					currentLabel = cleanText(child.Text())
+				} else if child.Is("dd") && currentLabel != "" {
+					// SNAR often nests dd inside dd; skip the wrapper dd with class "non-displayPc"
+					if child.HasClass("non-displayPc") {
+						return
+					}
+					val := cleanText(child.Text())
+					// Remove surrounding brackets [xxx]
+					val = strings.TrimPrefix(val, "[")
+					val = strings.TrimPrefix(val, "［")
+					val = strings.TrimSuffix(val, "]")
+					val = strings.TrimSuffix(val, "］")
+					if val == "" {
+						return
+					}
+
+					// Accumulate multiple dd values for same dt
+					switch {
+					case containsAny(currentLabel, "職種", "カテゴリ"):
+						job.Department = appendValue(job.Department, val)
+					case containsAny(currentLabel, "勤務地", "就業場所", "勤務場所"):
+						job.Location = appendValue(job.Location, val)
+					case containsAny(currentLabel, "給与", "年収", "報酬"):
+						job.Salary = appendValue(job.Salary, val)
+					case containsAny(currentLabel, "雇用形態", "契約"):
+						job.EmploymentType = appendValue(job.EmploymentType, val)
+					default:
+						job.RawFields[currentLabel] = appendValue(job.RawFields[currentLabel], val)
+					}
+				}
+			})
+		})
+
+		// Tags from ul.tag > li > a
+		var tags []string
+		block.Find("ul.tag li a").Each(func(_ int, a *goquery.Selection) {
+			tag := cleanText(a.Text())
+			if tag != "" {
+				tags = append(tags, tag)
+			}
+		})
+		if len(tags) > 0 {
+			job.RawFields["タグ"] = strings.Join(tags, ", ")
+		}
+
+		// Clean up empty RawFields
+		if len(job.RawFields) == 0 {
+			job.RawFields = nil
+		}
+
+		if job.Title != "" {
+			jobs = append(jobs, job)
+		}
+	})
+
+	return jobs
+}
+
+// containsAny checks if s contains any of the given substrings.
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// appendValue joins multiple values with "、".
+func appendValue(existing, newVal string) string {
+	if existing == "" {
+		return newVal
+	}
+	return existing + "、" + newVal
+}
+
+func parseSNARGeneric(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
+	// DL/table fallback
 	jobs := parseDefinitionLists(doc, pageURL)
 	if len(jobs) > 0 {
 		for i := range jobs {
@@ -639,7 +745,6 @@ func parseSNARDetail(doc *goquery.Document, pageURL string) []JobListing {
 		return jobs
 	}
 
-	// Fall back to table.
 	jobs = parseTableRows(doc, pageURL)
 	if len(jobs) > 0 {
 		for i := range jobs {
