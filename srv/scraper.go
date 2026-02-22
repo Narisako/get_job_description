@@ -80,7 +80,7 @@ func detectPlatform(rawURL string) platform {
 // ---------------------------------------------------------------------------
 
 const (
-	maxDetailPages = 50
+	maxDetailPages = 300
 	concurrency    = 3
 	delayBetween   = 500 * time.Millisecond
 	userAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
@@ -330,7 +330,7 @@ func jobFromLD(ld jsonLDJobPosting, pageURL string) JobListing {
 	}
 	job.Location = extractLocationFromLD(ld.JobLocation)
 	if ld.BaseSalary != nil {
-		job.Salary = fmt.Sprintf("%v", ld.BaseSalary.Value)
+		job.Salary = formatSalaryValue(ld.BaseSalary.Value)
 	}
 	switch et := ld.EmploymentType.(type) {
 	case string:
@@ -517,89 +517,185 @@ func fetchDetailPages(
 // --- HRMOS / HERP ---------------------------------------------------------
 
 func scrapeHRMOS(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
-	// Try JSON-LD first.
-	if jobs := parseJSONLD(doc, pageURL); len(jobs) > 0 {
-		return jobs
-	}
-
 	// Check if this is a list page with links to individual jobs.
 	links := collectJobLinks(doc, pageURL, []string{
 		`a[href*="/jobs/"]`,
+		`.pg-list-cassette a`,
 		`.job-list a`,
 		`.JobList a`,
 		`.JobList__item a`,
-		`.recruit-list a`,
 	})
+	// Filter out the list page itself and category/filter links
+	links = filterHRMOSJobLinks(links, pageURL)
 	if len(links) > 0 {
+		slog.Info("hrmos: fetching detail pages", "count", len(links))
 		return fetchDetailPages(client, links, parseHRMOSDetail)
 	}
 
-	// Treat as single detail page.
+	// Single detail page.
 	return parseHRMOSDetail(doc, pageURL)
 }
 
+// filterHRMOSJobLinks keeps only individual job detail URLs.
+func filterHRMOSJobLinks(links []string, pageURL string) []string {
+	var filtered []string
+	seen := make(map[string]bool)
+	for _, l := range links {
+		// Skip list pages (ends with /jobs or /jobs?...)
+		parsed, err := url.Parse(l)
+		if err != nil {
+			continue
+		}
+		path := strings.TrimSuffix(parsed.Path, "/")
+		// Must be a detail page: /pages/{company}/jobs/{jobId}
+		if !strings.Contains(path, "/jobs/") {
+			continue
+		}
+		// Remove query params for dedup
+		cleanURL := parsed.Scheme + "://" + parsed.Host + parsed.Path
+		if seen[cleanURL] {
+			continue
+		}
+		seen[cleanURL] = true
+		filtered = append(filtered, cleanURL)
+	}
+	if len(filtered) > maxDetailPages {
+		filtered = filtered[:maxDetailPages]
+	}
+	return filtered
+}
+
 func parseHRMOSDetail(doc *goquery.Document, pageURL string) []JobListing {
-	if jobs := parseJSONLD(doc, pageURL); len(jobs) > 0 {
+	// Try JSON-LD and split HRMOS description sections.
+	if jobs := parseHRMOSJsonLD(doc, pageURL); len(jobs) > 0 {
 		return jobs
 	}
 
 	job := JobListing{URL: pageURL, RawFields: make(map[string]string)}
 
 	// Title from heading.
-	for _, sel := range []string{".job-title", ".JobTitle", ".job-detail__title", "h1"} {
+	for _, sel := range []string{".sg-corporate-name", ".job-title", ".JobTitle", "h1"} {
 		if t := cleanText(doc.Find(sel).First().Text()); t != "" {
 			job.Title = t
 			break
 		}
 	}
 
-	// Description from body block.
-	for _, sel := range []string{".job-body", ".JobBody", ".job-detail__body", ".job-description"} {
-		if t := cleanText(doc.Find(sel).First().Text()); t != "" {
-			job.Description = t
-			break
-		}
+	// Location from HRMOS description area
+	if loc := cleanText(doc.Find(".pg-descriptions-location").First().Text()); loc != "" {
+		job.Location = loc
 	}
 
-	// Try DL/table fields.
-	var matched int
-	doc.Find("dl dt").Each(func(_ int, dt *goquery.Selection) {
-		dd := dt.Next()
-		if !dd.Is("dd") {
+	// Parse markdown sections with h1 headings
+	doc.Find(".pg-markdown h1, .jsc-markdown-text h1").Each(func(_ int, h1 *goquery.Selection) {
+		heading := cleanText(h1.Text())
+		// Collect text of all siblings until next h1
+		var parts []string
+		h1.NextAll().Each(func(_ int, sib *goquery.Selection) {
+			if sib.Is("h1") {
+				return
+			}
+			if t := cleanText(sib.Text()); t != "" {
+				parts = append(parts, t)
+			}
+		})
+		content := strings.Join(parts, "\n")
+		if content == "" {
 			return
 		}
-		if mapField(&job, dt.Text(), dd.Text()) {
-			matched++
-		} else {
-			label := cleanText(dt.Text())
-			if label != "" {
-				job.RawFields[label] = cleanText(dd.Text())
-			}
-		}
-	})
-	doc.Find("table tr").Each(func(_ int, tr *goquery.Selection) {
-		th := tr.Find("th").First()
-		td := tr.Find("td").First()
-		if th.Length() == 0 || td.Length() == 0 {
-			return
-		}
-		if mapField(&job, th.Text(), td.Text()) {
-			matched++
-		} else {
-			label := cleanText(th.Text())
-			if label != "" {
-				job.RawFields[label] = cleanText(td.Text())
-			}
-		}
+		applyHRMOSSection(&job, heading, content)
 	})
 
 	if len(job.RawFields) == 0 {
 		job.RawFields = nil
 	}
-	if job.Title == "" && job.Description == "" && matched == 0 {
+	if job.Title == "" && job.Description == "" {
 		return nil
 	}
 	return []JobListing{job}
+}
+
+// parseHRMOSJsonLD parses JSON-LD and splits the description by <h1> headings.
+func parseHRMOSJsonLD(doc *goquery.Document, pageURL string) []JobListing {
+	var jobs []JobListing
+	doc.Find(`script[type="application/ld+json"]`).Each(func(_ int, s *goquery.Selection) {
+		raw := s.Text()
+		var ld jsonLDJobPosting
+		if err := json.Unmarshal([]byte(raw), &ld); err != nil || !isJobPosting(ld.Type) {
+			return
+		}
+
+		job := jobFromLD(ld, pageURL)
+
+		// Split the HTML description by <h1> tags into sections.
+		htmlDesc := ld.Description
+		if strings.Contains(htmlDesc, "<h1>") {
+			sections := splitHTMLBySections(htmlDesc)
+			job.Description = ""
+			job.Requirements = ""
+			if job.RawFields == nil {
+				job.RawFields = make(map[string]string)
+			}
+			for heading, content := range sections {
+				applyHRMOSSection(&job, heading, content)
+			}
+			if len(job.RawFields) == 0 {
+				job.RawFields = nil
+			}
+		}
+
+		jobs = append(jobs, job)
+	})
+	return jobs
+}
+
+// splitHTMLBySections splits HTML content by <h1>...</h1> headings.
+func splitHTMLBySections(htmlContent string) map[string]string {
+	re := regexp.MustCompile(`(?i)<h1[^>]*>(.*?)</h1>`)
+	indices := re.FindAllStringIndex(htmlContent, -1)
+	headings := re.FindAllStringSubmatch(htmlContent, -1)
+
+	sections := make(map[string]string)
+	for i, match := range headings {
+		heading := cleanText(stripHTML(match[1]))
+		if heading == "" {
+			continue
+		}
+		// Content starts after this heading's end, ends at next heading or EOF
+		start := indices[i][1]
+		end := len(htmlContent)
+		if i+1 < len(indices) {
+			end = indices[i+1][0]
+		}
+		content := cleanText(stripHTML(htmlContent[start:end]))
+		if content != "" {
+			sections[heading] = content
+		}
+	}
+	return sections
+}
+
+// applyHRMOSSection maps a heading+content to the appropriate job field.
+func applyHRMOSSection(job *JobListing, heading, content string) {
+	switch {
+	case containsAny(heading, "職務内容", "業務内容", "仕事内容"):
+		job.Description = content
+	case containsAny(heading, "応募資格", "必須要件", "求める人材"):
+		job.Requirements = content
+	case containsAny(heading, "待遍", "給与", "年収", "報酬"):
+		if job.Salary == "" {
+			job.Salary = content
+		} else {
+			job.RawFields[heading] = content
+		}
+	case containsAny(heading, "会社情報", "関連URL"):
+		// Skip these generic sections
+	default:
+		if job.RawFields == nil {
+			job.RawFields = make(map[string]string)
+		}
+		job.RawFields[heading] = content
+	}
 }
 
 // --- SNAR -----------------------------------------------------------------
@@ -928,6 +1024,45 @@ func applySNARDetail(job *JobListing, data snarDetailData) {
 	}
 	if len(job.RawFields) == 0 {
 		job.RawFields = nil
+	}
+}
+
+// formatSalaryValue extracts a human-readable salary from JSON-LD baseSalary.value.
+func formatSalaryValue(v interface{}) string {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		min, _ := val["minValue"]
+		max, _ := val["maxValue"]
+		unit, _ := val["unitText"]
+		var parts []string
+		if min != nil && fmt.Sprintf("%v", min) != "0" && fmt.Sprintf("%v", min) != "<nil>" {
+			parts = append(parts, fmt.Sprintf("%v", min))
+		}
+		if max != nil && fmt.Sprintf("%v", max) != "0" && fmt.Sprintf("%v", max) != "<nil>" {
+			parts = append(parts, fmt.Sprintf("%v", max))
+		}
+		result := strings.Join(parts, "〜")
+		if u, ok := unit.(string); ok && u != "" {
+			switch u {
+			case "MONTH":
+				result += "円/月"
+			case "YEAR":
+				result += "円/年"
+			case "HOUR":
+				result += "円/時"
+			default:
+				result += " (" + u + ")"
+			}
+		}
+		return result
+	case string:
+		return val
+	default:
+		s := fmt.Sprintf("%v", v)
+		if s == "<nil>" {
+			return ""
+		}
+		return s
 	}
 }
 
