@@ -50,12 +50,13 @@ type ScrapeResult struct {
 type platform string
 
 const (
-	platformHRMOS      platform = "hrmos"
-	platformSNAR       platform = "snar"
-	platformAXOL       platform = "axol"
-	platformLever      platform = "lever"
-	platformGreenhouse platform = "greenhouse"
-	platformGeneric    platform = "generic"
+	platformHRMOS            platform = "hrmos"
+	platformSNAR             platform = "snar"
+	platformAXOL             platform = "axol"
+	platformLever            platform = "lever"
+	platformGreenhouse       platform = "greenhouse"
+	platformToyotaConnected  platform = "toyotaconnected"
+	platformGeneric          platform = "generic"
 )
 
 func detectPlatform(rawURL string) platform {
@@ -70,6 +71,8 @@ func detectPlatform(rawURL string) platform {
 		return platformLever
 	case strings.Contains(rawURL, "greenhouse.io"):
 		return platformGreenhouse
+	case strings.Contains(rawURL, "toyotaconnected.co.jp/career"):
+		return platformToyotaConnected
 	default:
 		// Check if the page uses Lever API (e.g., woven.toyota)
 		return platformGeneric
@@ -1561,6 +1564,114 @@ func parseGreenhouseDetail(doc *goquery.Document, pageURL string) []JobListing {
 // Generic parser (fallback)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Toyota Connected (company.toyotaconnected.co.jp/career/)
+// ---------------------------------------------------------------------------
+
+func scrapeToyotaConnected(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
+	// Collect all detail.php?id=XXX links from the career top page
+	baseURL, _ := url.Parse(pageURL)
+	seen := map[string]bool{}
+	var detailURLs []string
+	doc.Find(`a[href*="detail.php"]`).Each(func(_ int, a *goquery.Selection) {
+		href, exists := a.Attr("href")
+		if !exists {
+			return
+		}
+		absURL := resolveURL(baseURL.String(), href)
+		if !seen[absURL] {
+			seen[absURL] = true
+			detailURLs = append(detailURLs, absURL)
+		}
+	})
+	slog.Info("toyotaconnected: found detail links", "count", len(detailURLs))
+	if len(detailURLs) == 0 {
+		return nil
+	}
+	return fetchDetailPages(client, detailURLs, parseToyotaConnectedDetail)
+}
+
+func parseToyotaConnectedDetail(doc *goquery.Document, pageURL string) []JobListing {
+	// Title: h1 text (strip the span category prefix)
+	h1 := doc.Find("main.detail h1, main h1").First()
+	title := ""
+	if h1.Length() > 0 {
+		// Remove the span (category label like "IT系に関する募集職種")
+		h1copy := h1.Clone()
+		h1copy.Find("span").Remove()
+		title = cleanText(h1copy.Text())
+	}
+	if title == "" {
+		return nil
+	}
+
+	// Category/department from .category div
+	category := cleanText(doc.Find(".category").First().Text())
+
+	job := JobListing{
+		Title:      title,
+		Department: category,
+		URL:        pageURL,
+		RawFields:  map[string]string{},
+	}
+
+	// Parse dl > dt/dd pairs in section.terms
+	doc.Find("section.terms dl dt").Each(func(_ int, dt *goquery.Selection) {
+		dd := dt.Next()
+		if dd.Length() == 0 || goquery.NodeName(dd) != "dd" {
+			return
+		}
+		// Get HTML content and convert br to newlines
+		ddHTML, _ := dd.Html()
+		ddHTML = strings.ReplaceAll(ddHTML, "<br/>", "\n")
+		ddHTML = strings.ReplaceAll(ddHTML, "<br>", "\n")
+		ddHTML = strings.ReplaceAll(ddHTML, "<br />", "\n")
+		value := cleanText(stripHTML(ddHTML))
+
+		label := cleanText(dt.Text())
+		// Remove leading ■ and whitespace
+		label = strings.TrimLeft(label, "■\u3000 \t")
+		label = strings.TrimSpace(label)
+
+		applyToyotaConnectedField(&job, label, value)
+	})
+
+	return []JobListing{job}
+}
+
+func applyToyotaConnectedField(job *JobListing, label, value string) {
+	switch {
+	case containsAny(label, "役割", "業務内容", "仕事内容"):
+		job.Description = appendValue(job.Description, value)
+	case containsAny(label, "求める経験", "必須", "MUST", "求めるスキル"):
+		job.Requirements = appendValue(job.Requirements, "【必須】\n"+value)
+	case containsAny(label, "あれば望ましい", "歓迎", "WANT"):
+		job.Requirements = appendValue(job.Requirements, "【歓迎】\n"+value)
+	case containsAny(label, "求める人物像"):
+		job.Requirements = appendValue(job.Requirements, "【求める人物像】\n"+value)
+	case containsAny(label, "勤務地", "就業場所"):
+		job.Location = value
+	case containsAny(label, "給与", "年収", "報酬"):
+		job.Salary = value
+	case containsAny(label, "雇用形態", "契約"):
+		job.EmploymentType = value
+	case containsAny(label, "選考部署", "部署", "配属"):
+		job.Department = appendValue(job.Department, value)
+	case containsAny(label, "等級"):
+		job.RawFields[label] = value
+	case containsAny(label, "魅力", "ポジション"):
+		job.RawFields["ポジションの魅力"] = value
+	case containsAny(label, "参考"):
+		job.RawFields["参考情報"] = value
+	case containsAny(label, "諸条件"):
+		// Skip - this links to the common info section
+	default:
+		if value != "" {
+			job.RawFields[label] = value
+		}
+	}
+}
+
 func scrapeGeneric(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
 	// 0. Check if this domain maps to a known Lever board
 	if parsed, err := url.Parse(pageURL); err == nil {
@@ -1785,6 +1896,8 @@ func ScrapeCareerPage(targetURL string) (*ScrapeResult, error) {
 		jobs = scrapeLever(client, doc, targetURL)
 	case platformGreenhouse:
 		jobs = scrapeGreenhouse(client, doc, targetURL)
+	case platformToyotaConnected:
+		jobs = scrapeToyotaConnected(client, doc, targetURL)
 	default:
 		jobs = scrapeGeneric(client, doc, targetURL)
 	}
