@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>求人スクレイピングツール</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
+  --primary-light: #dbeafe;
+  --bg: #f8fafc;
+  --card: #ffffff;
+  --text: #1e293b;
+  --text-muted: #64748b;
+  --border: #e2e8f0;
+  --radius: 10px;
+  --shadow: 0 1px 3px rgba(0,0,0,.08), 0 1px 2px rgba(0,0,0,.06);
+  --shadow-lg: 0 10px 25px rgba(0,0,0,.08), 0 4px 10px rgba(0,0,0,.04);
+}
+
+body {
+  font-family: 'Noto Sans JP', sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.7;
+  min-height: 100vh;
+}
+
+.container { max-width: 860px; margin: 0 auto; padding: 0 20px; }
+
+/* ── Header ── */
+header {
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  padding: 20px 0;
+  position: sticky; top: 0; z-index: 10;
+}
+header .container { display: flex; align-items: center; gap: 12px; }
+header h1 { font-size: 1.25rem; font-weight: 700; white-space: nowrap; }
+header .badge {
+  font-size: .7rem; font-weight: 600;
+  background: var(--primary-light); color: var(--primary);
+  padding: 2px 8px; border-radius: 99px;
+}
+
+/* ── Input Area ── */
+.input-section { padding: 32px 0 24px; }
+.input-group {
+  display: flex; gap: 10px;
+  background: var(--card);
+  padding: 8px;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+  border: 1px solid var(--border);
+}
+.input-group input {
+  flex: 1; min-width: 0;
+  border: none; outline: none;
+  font-family: inherit; font-size: .95rem;
+  padding: 10px 14px;
+  background: transparent;
+  color: var(--text);
+}
+.input-group input::placeholder { color: var(--text-muted); }
+
+btn, .btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  font-family: inherit; font-size: .9rem; font-weight: 600;
+  border: none; border-radius: 8px; cursor: pointer;
+  padding: 10px 22px; white-space: nowrap;
+  transition: background .15s, opacity .15s, transform .1s;
+}
+.btn-primary { background: var(--primary); color: #fff; }
+.btn-primary:hover { background: var(--primary-hover); }
+.btn-primary:active { transform: scale(.97); }
+.btn-primary:disabled { opacity: .55; cursor: not-allowed; transform: none; }
+.btn-outline {
+  background: var(--card); color: var(--primary);
+  border: 1px solid var(--border);
+}
+.btn-outline:hover { background: var(--primary-light); }
+
+.helper-text {
+  margin-top: 10px; font-size: .8rem; color: var(--text-muted); padding-left: 4px;
+}
+
+/* ── Loading ── */
+.loading { display: none; text-align: center; padding: 48px 0; }
+.loading.active { display: block; }
+.spinner {
+  width: 36px; height: 36px; margin: 0 auto 16px;
+  border: 3px solid var(--border); border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin .7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.loading p { font-size: .9rem; color: var(--text-muted); }
+
+/* ── Error ── */
+.error-msg {
+  display: none; margin-top: 16px; padding: 14px 18px;
+  background: #fef2f2; color: #b91c1c;
+  border: 1px solid #fecaca; border-radius: var(--radius);
+  font-size: .88rem;
+}
+.error-msg.active { display: block; }
+
+/* ── Results ── */
+.results-section { display: none; padding-bottom: 48px; }
+.results-section.active { display: block; }
+.results-header {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 12px;
+  margin-bottom: 18px;
+}
+.results-header h2 { font-size: 1.05rem; font-weight: 600; }
+.results-count {
+  font-size: .85rem; color: var(--text-muted); font-weight: 400;
+}
+
+/* ── Cards ── */
+.card-list { display: flex; flex-direction: column; gap: 14px; }
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px 24px;
+  box-shadow: var(--shadow);
+  transition: box-shadow .15s, border-color .15s;
+}
+.card:hover { box-shadow: var(--shadow-lg); border-color: #cbd5e1; }
+.card-title {
+  font-size: 1rem; font-weight: 600; margin-bottom: 6px;
+  display: flex; align-items: start; gap: 8px;
+}
+.card-title a {
+  color: var(--primary); text-decoration: none;
+}
+.card-title a:hover { text-decoration: underline; }
+.card-meta {
+  display: flex; flex-wrap: wrap; gap: 8px 16px;
+  font-size: .82rem; color: var(--text-muted); margin-bottom: 8px;
+}
+.card-meta span { display: inline-flex; align-items: center; gap: 4px; }
+.card-desc {
+  font-size: .88rem; color: #475569; line-height: 1.8;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.tag {
+  display: inline-block; font-size: .75rem; font-weight: 500;
+  background: var(--primary-light); color: var(--primary);
+  padding: 2px 10px; border-radius: 99px; margin: 2px 2px 0 0;
+}
+
+/* ── Responsive ── */
+@media (max-width: 600px) {
+  .input-group { flex-direction: column; }
+  .btn { width: 100%; }
+  .card { padding: 16px; }
+  .results-header { flex-direction: column; align-items: flex-start; }
+}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="container">
+    <h1>📋 採用職種リスト作成ツール</h1>
+    <span class="badge">HRMOS / SNAR / AXOL 対応</span>
+  </div>
+</header>
+
+<main class="container">
+  <section class="input-section">
+    <div class="input-group">
+      <input type="url" id="urlInput" placeholder="キャリア採用ページのURLを入力してください" autocomplete="url">
+      <button class="btn btn-primary" id="scrapeBtn" onclick="startScrape()">取得開始</button>
+    </div>
+    <p class="helper-text">企業のキャリア採用ページURLを入力すると、掲載されている求人情報を一覧で取得します。</p>
+    <div class="error-msg" id="errorMsg"></div>
+  </section>
+
+  <div class="loading" id="loading">
+    <div class="spinner"></div>
+    <p>ページを取得・解析中です…<br><small>ページ数が多い場合、数十秒かかることがあります</small></p>
+  </div>
+
+  <section class="results-section" id="results">
+    <div class="results-header">
+      <h2>取得結果 <span class="results-count" id="resultCount"></span></h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <span class="tag" id="platformTag" style="font-size:.8rem;padding:4px 12px"></span>
+        <button class="btn btn-outline" onclick="downloadJSON()">⬇ JSONダウンロード</button>
+      </div>
+    </div>
+    <div class="card-list" id="cardList"></div>
+  </section>
+</main>
+
+<script>
+let scrapeData = null;
+
+const $url = document.getElementById('urlInput');
+const $btn = document.getElementById('scrapeBtn');
+const $loading = document.getElementById('loading');
+const $error = document.getElementById('errorMsg');
+const $results = document.getElementById('results');
+const $cards = document.getElementById('cardList');
+const $count = document.getElementById('resultCount');
+const $platform = document.getElementById('platformTag');
+
+$url.addEventListener('keydown', e => { if (e.key === 'Enter') startScrape(); });
+
+async function startScrape() {
+  const url = $url.value.trim();
+  if (!url) { showError('URLを入力してください。'); return; }
+  if (!/^https?:\/\//i.test(url)) { showError('有効なURL（http:// または https://）を入力してください。'); return; }
+
+  $btn.disabled = true;
+  $loading.classList.add('active');
+  $results.classList.remove('active');
+  hideError();
+
+  try {
+    const resp = await fetch('/api/scrape', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url })
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) throw new Error(data.error || 'サーバーエラーが発生しました。');
+    if (!data.jobs || data.jobs.length === 0) throw new Error('求人情報が見つかりませんでした。URLを確認してください。');
+
+    scrapeData = data;
+    renderResults(data);
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    $btn.disabled = false;
+    $loading.classList.remove('active');
+  }
+}
+
+function renderResults(data) {
+  $count.textContent = `（${data.jobs.length}件）`;
+  $platform.textContent = data.platform || '汎用';
+  $cards.innerHTML = '';
+
+  data.jobs.forEach(job => {
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    let titleHtml = esc(job.title || '（職種名なし）');
+    if (job.url) titleHtml = `<a href="${esc(job.url)}" target="_blank" rel="noopener">${titleHtml}</a>`;
+
+    let meta = '';
+    if (job.department) meta += `<span>🏢 ${esc(job.department)}</span>`;
+    if (job.location) meta += `<span>📍 ${esc(job.location)}</span>`;
+    if (job.employment_type) meta += `<span>📄 ${esc(job.employment_type)}</span>`;
+    if (job.salary) meta += `<span>💰 ${esc(job.salary)}</span>`;
+
+    let desc = '';
+    if (job.description) desc += `<p><strong>業務内容:</strong> ${esc(job.description)}</p>`;
+    if (job.requirements) desc += `<p style="margin-top:6px"><strong>応募資格:</strong> ${esc(job.requirements)}</p>`;
+
+    // Raw fields
+    let rawHtml = '';
+    if (job.raw_fields && Object.keys(job.raw_fields).length > 0) {
+      for (const [k, v] of Object.entries(job.raw_fields)) {
+        rawHtml += `<p style="margin-top:4px"><strong>${esc(k)}:</strong> ${esc(v)}</p>`;
+      }
+    }
+
+    card.innerHTML = `
+      <div class="card-title">${titleHtml}</div>
+      ${meta ? `<div class="card-meta">${meta}</div>` : ''}
+      <div class="card-desc" style="-webkit-line-clamp:unset">${desc}${rawHtml}</div>
+    `;
+
+    // Click to expand/collapse long descriptions
+    const descEl = card.querySelector('.card-desc');
+    if ((job.description||'').length + (job.requirements||'').length > 300) {
+      descEl.style.webkitLineClamp = '4';
+      descEl.style.cursor = 'pointer';
+      descEl.title = 'クリックで展開';
+      descEl.onclick = () => {
+        const expanded = descEl.style.webkitLineClamp === 'unset';
+        descEl.style.webkitLineClamp = expanded ? '4' : 'unset';
+      };
+    }
+
+    $cards.appendChild(card);
+  });
+
+  $results.classList.add('active');
+}
+
+function downloadJSON() {
+  if (!scrapeData) return;
+  const blob = new Blob([JSON.stringify(scrapeData, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  try {
+    const host = new URL(scrapeData.source_url).hostname.replace(/\./g, '_');
+    a.download = `jobs_${host}_${new Date().toISOString().slice(0,10)}.json`;
+  } catch { a.download = 'jobs.json'; }
+  a.href = URL.createObjectURL(blob);
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function showError(msg) { $error.textContent = msg; $error.classList.add('active'); }
+function hideError() { $error.classList.remove('active'); }
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+</script>
+
+</body>
+</html>

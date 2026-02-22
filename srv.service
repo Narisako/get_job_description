@@ -1,0 +1,15 @@
+[Unit]
+Description=Job Search Career Scraper
+After=network.target
+
+[Service]
+Type=simple
+User=exedev
+WorkingDirectory=/home/exedev/jobsearch
+ExecStart=/home/exedev/jobsearch/jobsearch -listen :8000
+Restart=on-failure
+RestartSec=5
+Environment=HOME=/home/exedev
+
+[Install]
+WantedBy=multi-user.target
