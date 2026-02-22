@@ -56,6 +56,9 @@ const (
 	platformLever            platform = "lever"
 	platformGreenhouse       platform = "greenhouse"
 	platformToyotaConnected  platform = "toyotaconnected"
+	platformJPosting         platform = "jposting"
+	platformDensoCreate      platform = "densocreate"
+	platformAisinSoftware    platform = "aisinsoftware"
 	platformGeneric          platform = "generic"
 )
 
@@ -73,6 +76,12 @@ func detectPlatform(rawURL string) platform {
 		return platformGreenhouse
 	case strings.Contains(rawURL, "toyotaconnected.co.jp/career"):
 		return platformToyotaConnected
+	case strings.Contains(rawURL, "jposting.net"):
+		return platformJPosting
+	case strings.Contains(rawURL, "denso-create.jp/recruit"):
+		return platformDensoCreate
+	case strings.Contains(rawURL, "aisin-software") && strings.Contains(rawURL, "career"):
+		return platformAisinSoftware
 	default:
 		// Check if the page uses Lever API (e.g., woven.toyota)
 		return platformGeneric
@@ -1725,6 +1734,497 @@ func applyToyotaConnectedField(job *JobListing, label, value string) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// JPosting (jsd.jposting.net) — Toyota Systems, Daihatsu, etc.
+// ---------------------------------------------------------------------------
+
+// jpostingBoardConfig holds the API host info for a jposting board.
+type jpostingBoardConfig struct {
+	board   string // e.g. "toyotasystems", "daihatsu"
+	listURL string // jobs list API URL
+	detURL  string // job detail base URL
+}
+
+func parseJPostingBoard(rawURL string) jpostingBoardConfig {
+	// Extract board name from URL like https://jsd.jposting.net/toyotasystems/
+	u, _ := url.Parse(rawURL)
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	board := parts[0]
+	return jpostingBoardConfig{
+		board:   board,
+		listURL: fmt.Sprintf("https://jsdp03.jcareers.com/%s/u/jobs.phtml?job_list=1", board),
+		detURL:  fmt.Sprintf("https://js03.jposting.net/%s/u/job.phtml", board),
+	}
+}
+
+func scrapeJPosting(client *http.Client, pageURL string) []JobListing {
+	cfg := parseJPostingBoard(pageURL)
+	slog.Info("jposting: fetching job list", "board", cfg.board)
+
+	// Fetch job list JSON
+	req, err := http.NewRequest("GET", cfg.listURL, nil)
+	if err != nil {
+		slog.Error("jposting: request error", "error", err)
+		return nil
+	}
+	req.Header.Set("Referer", pageURL)
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		slog.Error("jposting: fetch error", "error", err)
+		return nil
+	}
+	defer resp.Body.Close()
+
+	var data jpostingJobList
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		slog.Error("jposting: json decode error", "error", err)
+		return nil
+	}
+
+	// Collect all job IDs with category
+	type jobRef struct {
+		id       string
+		name     string
+		category string
+		tags     map[string]string
+	}
+	var refs []jobRef
+	for _, cat := range data.Embedded.JobCategory {
+		for _, job := range cat.Embedded.Job {
+			refs = append(refs, jobRef{
+				id:       job.ID,
+				name:     job.Name,
+				category: cat.Name,
+				tags:     job.JobTags,
+			})
+		}
+	}
+	slog.Info("jposting: found jobs in list", "count", len(refs))
+
+	// Fetch detail pages concurrently
+	var (
+		mu   sync.Mutex
+		jobs []JobListing
+		sem  = make(chan struct{}, concurrency)
+		wg   sync.WaitGroup
+	)
+	for _, ref := range refs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(r jobRef) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			time.Sleep(delayBetween)
+
+			detailURL := fmt.Sprintf("%s?job_code=%s", cfg.detURL, r.id)
+			job := fetchJPostingDetail(client, detailURL, pageURL)
+			if job == nil {
+				// Fallback: use list data
+				job = &JobListing{Title: r.name, URL: detailURL}
+			}
+			if job.Title == "" {
+				job.Title = r.name
+			}
+			if job.Department == "" {
+				job.Department = r.category
+			}
+			if job.URL == "" {
+				job.URL = detailURL
+			}
+			// Add tags to raw fields
+			if len(r.tags) > 0 {
+				if job.RawFields == nil {
+					job.RawFields = make(map[string]string)
+				}
+				var tagVals []string
+				for _, v := range r.tags {
+					tagVals = append(tagVals, v)
+				}
+				job.RawFields["タグ"] = strings.Join(tagVals, ", ")
+			}
+
+			mu.Lock()
+			jobs = append(jobs, *job)
+			mu.Unlock()
+		}(ref)
+	}
+	wg.Wait()
+	return jobs
+}
+
+func fetchJPostingDetail(client *http.Client, detailURL, referer string) *JobListing {
+	req, err := http.NewRequest("GET", detailURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Referer", referer)
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		slog.Error("jposting: detail fetch error", "url", detailURL, "error", err)
+		return nil
+	}
+	defer resp.Body.Close()
+
+	// EUC-JP encoded pages — use charset detection
+	reader, err := charset.NewReader(resp.Body, resp.Header.Get("Content-Type"))
+	if err != nil {
+		return nil
+	}
+	doc, err := goquery.NewDocumentFromReader(reader)
+	if err != nil {
+		return nil
+	}
+
+	return parseJPostingDetailPage(doc, detailURL)
+}
+
+func parseJPostingDetailPage(doc *goquery.Document, pageURL string) *JobListing {
+	// Title: h4 is job title, h3 is category
+	title := cleanText(doc.Find("h4").First().Text())
+	if title == "" {
+		title = cleanText(doc.Find(".jobbox h3").Last().Text())
+	}
+	if title == "" {
+		title = cleanText(doc.Find("title").Text())
+		if idx := strings.Index(title, " | "); idx > 0 {
+			title = title[:idx]
+		}
+	}
+
+	job := &JobListing{Title: title, URL: pageURL, RawFields: make(map[string]string)}
+
+	// jposting uses td pairs (odd=label, even=value) without th elements.
+	// Each pair: <td>label</td> <td>value</td>
+	tds := doc.Find(".jobtable td")
+	for i := 0; i+1 < tds.Length(); i += 2 {
+		labelTD := tds.Eq(i)
+		valueTD := tds.Eq(i + 1)
+		label := cleanText(labelTD.Text())
+		// Convert br to newlines
+		valHTML, _ := valueTD.Html()
+		valHTML = strings.ReplaceAll(valHTML, "<br/>", "\n")
+		valHTML = strings.ReplaceAll(valHTML, "<br>", "\n")
+		valHTML = strings.ReplaceAll(valHTML, "<br />", "\n")
+		value := cleanText(stripHTML(valHTML))
+		if label != "" && value != "" {
+			applyJPostingField(job, label, value)
+		}
+	}
+
+	if len(job.RawFields) == 0 {
+		job.RawFields = nil
+	}
+	return job
+}
+
+func applyJPostingField(job *JobListing, label, value string) {
+	switch {
+	case containsAny(label, "職務内容", "仕事内容", "業務内容"):
+		job.Description = appendValue(job.Description, value)
+	case containsAny(label, "応募資格", "必須", "求める"):
+		job.Requirements = appendValue(job.Requirements, value)
+	case containsAny(label, "勤務地"):
+		job.Location = value
+	case containsAny(label, "待遇"):
+		// Parse salary from 待遇 field
+		job.Salary = value
+	default:
+		if value != "" {
+			if job.RawFields == nil {
+				job.RawFields = make(map[string]string)
+			}
+			job.RawFields[label] = value
+		}
+	}
+}
+
+// jposting JSON structures
+type jpostingJobList struct {
+	Embedded struct {
+		JobCategory map[string]jpostingCategory `json:"job_category"`
+	} `json:"_embedded"`
+}
+
+type jpostingCategory struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Embedded struct {
+		Job map[string]jpostingJob `json:"job"`
+	} `json:"_embedded"`
+}
+
+type jpostingJob struct {
+	ID      string            `json:"id"`
+	Name    string            `json:"name"`
+	IsNew   bool              `json:"is_new"`
+	JobTags map[string]string `json:"job_tags"`
+}
+
+// ---------------------------------------------------------------------------
+// Denso Create (denso-create.jp/recruit/application-career/)
+// ---------------------------------------------------------------------------
+
+func scrapeDensoCreate(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
+	var jobs []JobListing
+
+	// Table 0 is common info (location, hours, salary, benefits)
+	// Tables 1-6 are individual job postings with 募集職種/職務内容/応募要項
+	var commonFields map[string]string
+
+	doc.Find("table").Each(func(i int, tbl *goquery.Selection) {
+		fields := make(map[string]string)
+		tbl.Find("tr").Each(func(_ int, tr *goquery.Selection) {
+			th := tr.Find("th").First()
+			td := tr.Find("td").First()
+			if th.Length() == 0 || td.Length() == 0 {
+				return
+			}
+			label := cleanText(th.Text())
+			html, _ := td.Html()
+			html = strings.ReplaceAll(html, "<br/>", "\n")
+			html = strings.ReplaceAll(html, "<br>", "\n")
+			html = strings.ReplaceAll(html, "<br />", "\n")
+			value := cleanText(stripHTML(html))
+			fields[label] = value
+		})
+
+		// First table (i==0) has common info like 勤務地, 給与, etc.
+		if i == 0 {
+			commonFields = fields
+			return
+		}
+
+		// Job tables have 募集職種, 職務内容, 応募要項
+		title := fields["募集職種"]
+		if title == "" {
+			return
+		}
+
+		job := JobListing{
+			Title:        title,
+			Description:  fields["職務内容"],
+			Requirements: fields["応募要項"],
+			URL:          fmt.Sprintf("%s#rec%02d", pageURL, i),
+			RawFields:    make(map[string]string),
+		}
+
+		// Apply common fields
+		if commonFields != nil {
+			if v, ok := commonFields["勤務地"]; ok {
+				job.Location = v
+			}
+			if v, ok := commonFields["給与"]; ok {
+				job.Salary = v
+			}
+			for _, key := range []string{"勤務時間", "待遇・福利厚生", "休日・休暇"} {
+				if v, ok := commonFields[key]; ok {
+					job.RawFields[key] = v
+				}
+			}
+		}
+		if len(job.RawFields) == 0 {
+			job.RawFields = nil
+		}
+		jobs = append(jobs, job)
+	})
+
+	slog.Info("densocreate: parsed jobs", "count", len(jobs))
+	return jobs
+}
+
+// ---------------------------------------------------------------------------
+// Aisin Software (aisin.com/.../aisin-software/.../career.html)
+// ---------------------------------------------------------------------------
+
+func scrapeAisinSoftware(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
+	var jobs []JobListing
+
+	// Common info from the main table
+	commonFields := make(map[string]string)
+	doc.Find("table.table01 tr, table.tableStyle01 tr").Each(func(_ int, tr *goquery.Selection) {
+		th := tr.Find("th").First()
+		td := tr.Find("td").First()
+		if th.Length() == 0 || td.Length() == 0 {
+			return
+		}
+		label := cleanText(th.Text())
+		// Skip the "オファーポジション" cell which contains all accordions
+		if containsAny(label, "オファーポジション") {
+			return
+		}
+		html, _ := td.Html()
+		html = strings.ReplaceAll(html, "<br/>", "\n")
+		html = strings.ReplaceAll(html, "<br>", "\n")
+		html = strings.ReplaceAll(html, "<br />", "\n")
+		value := cleanText(stripHTML(html))
+		commonFields[label] = value
+	})
+
+	// Track current department from h3 headings with ■...部 pattern.
+	// Department h3s appear outside dl.accordionVox, while section h3s
+	// (■仕事内容, ■応募資格, ■勤務地) appear inside.
+	// We iterate over all top-level h3 and dl.accordionVox elements.
+	currentDept := ""
+
+	// Collect department h3 elements that are NOT inside dl.accordionVox
+	doc.Find("h3").Each(func(_ int, h3 *goquery.Selection) {
+		// Skip h3 inside dl.accordionVox (section headings like ■仕事内容)
+		if h3.ParentsFiltered("dl.accordionVox").Length() > 0 {
+			return
+		}
+		text := cleanText(h3.Text())
+		// Extract ■...部 pattern (may follow other text on same line)
+		if idx := strings.Index(text, "■"); idx >= 0 {
+			suffix := text[idx:]
+			if strings.Contains(suffix, "部") {
+				// Extract just the ■...部 portion
+				lines := strings.Split(suffix, "\n")
+				for _, line := range lines {
+					line = strings.TrimSpace(line)
+					if strings.HasPrefix(line, "■") && strings.Contains(line, "部") {
+						currentDept = strings.TrimPrefix(line, "■")
+						break
+					}
+				}
+			}
+		}
+	})
+
+	// Reset for iteration
+	currentDept = ""
+
+	// Use siblings approach: iterate all children of the accordion container
+	doc.Find("h3, dl.accordionVox").Each(func(_ int, el *goquery.Selection) {
+		if goquery.NodeName(el) == "h3" {
+			// Only process h3 outside of accordions
+			if el.ParentsFiltered("dl.accordionVox").Length() > 0 {
+				return
+			}
+			text := cleanText(el.Text())
+			if idx := strings.Index(text, "■"); idx >= 0 {
+				lines := strings.Split(text[idx:], "\n")
+				for _, line := range lines {
+					line = strings.TrimSpace(line)
+					if strings.HasPrefix(line, "■") && strings.Contains(line, "部") {
+						currentDept = strings.TrimPrefix(line, "■")
+						break
+					}
+				}
+			}
+			return
+		}
+
+		// dl.accordionVox
+		dt := el.Find("dt").First()
+		dd := el.Find("dd").First()
+		if dt.Length() == 0 || dd.Length() == 0 {
+			return
+		}
+
+		title := cleanText(dt.Text())
+		if title == "" {
+			return
+		}
+
+		job := JobListing{
+			Title:      title,
+			Department: currentDept,
+			URL:        pageURL,
+			RawFields:  make(map[string]string),
+		}
+
+		// Parse sections from h3/h4 within dd
+		var currentSection string
+		var sectionParts []string
+
+		flushSection := func() {
+			if currentSection == "" || len(sectionParts) == 0 {
+				return
+			}
+			content := strings.Join(sectionParts, "\n")
+			applyAisinSoftwareSection(&job, currentSection, content)
+			sectionParts = nil
+		}
+
+		dd.Children().Each(func(_ int, child *goquery.Selection) {
+			node := goquery.NodeName(child)
+			text := cleanText(child.Text())
+			if (node == "h3" || node == "h4") && text != "" {
+				flushSection()
+				currentSection = text
+			} else if text != "" {
+				sectionParts = append(sectionParts, text)
+			}
+		})
+		flushSection()
+
+		// Apply common fields
+		if v, ok := commonFields["給与（モデル年収）"]; ok {
+			job.Salary = v
+		}
+		if v, ok := commonFields["雇用形態"]; ok {
+			job.EmploymentType = v
+		}
+		for _, key := range []string{"諸手当", "賞与", "休日休暇", "福利厚生制度", "勤務時間"} {
+			if v, ok := commonFields[key]; ok {
+				job.RawFields[key] = v
+			}
+		}
+
+		if len(job.RawFields) == 0 {
+			job.RawFields = nil
+		}
+		jobs = append(jobs, job)
+	})
+
+	slog.Info("aisinsoftware: parsed jobs", "count", len(jobs))
+	return jobs
+}
+
+func applyAisinSoftwareSection(job *JobListing, heading, content string) {
+	switch {
+	case containsAny(heading, "■仕事内容", "仕事内容"):
+		job.Description = appendValue(job.Description, content)
+	case containsAny(heading, "募集背景"):
+		job.Description = appendValue(job.Description, "【募集背景】\n"+content)
+	case containsAny(heading, "【仕事内容】", "【業務詳細】"):
+		job.Description = appendValue(job.Description, content)
+	case containsAny(heading, "配属先情報", "ミッション", "方向性"):
+		if job.RawFields == nil {
+			job.RawFields = make(map[string]string)
+		}
+		job.RawFields[heading] = content
+	case containsAny(heading, "特徴", "やりがい"):
+		if job.RawFields == nil {
+			job.RawFields = make(map[string]string)
+		}
+		job.RawFields[heading] = content
+	case containsAny(heading, "■応募資格", "応募資格"):
+		job.Requirements = appendValue(job.Requirements, content)
+	case containsAny(heading, "必須", "MUST"):
+		job.Requirements = appendValue(job.Requirements, "【必須(MUST)】\n"+content)
+	case containsAny(heading, "歓迎", "WANT"):
+		job.Requirements = appendValue(job.Requirements, "【歓迎(WANT)】\n"+content)
+	case containsAny(heading, "求める人物像"):
+		job.Requirements = appendValue(job.Requirements, "【求める人物像】\n"+content)
+	case containsAny(heading, "■勤務地", "勤務地"):
+		// Clean up UI artifacts like "閉じる" button text
+		content = strings.ReplaceAll(content, "閉じる", "")
+		job.Location = strings.TrimSpace(content)
+	default:
+		if content != "" {
+			if job.RawFields == nil {
+				job.RawFields = make(map[string]string)
+			}
+			job.RawFields[heading] = content
+		}
+	}
+}
+
 func scrapeGeneric(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
 	// 0. Check if this domain maps to a known Lever board
 	if parsed, err := url.Parse(pageURL); err == nil {
@@ -1951,6 +2451,12 @@ func ScrapeCareerPage(targetURL string) (*ScrapeResult, error) {
 		jobs = scrapeGreenhouse(client, doc, targetURL)
 	case platformToyotaConnected:
 		jobs = scrapeToyotaConnected(client, doc, targetURL)
+	case platformJPosting:
+		jobs = scrapeJPosting(client, targetURL)
+	case platformDensoCreate:
+		jobs = scrapeDensoCreate(client, doc, targetURL)
+	case platformAisinSoftware:
+		jobs = scrapeAisinSoftware(client, doc, targetURL)
 	default:
 		jobs = scrapeGeneric(client, doc, targetURL)
 	}
