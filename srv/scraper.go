@@ -79,7 +79,7 @@ func detectPlatform(rawURL string) platform {
 		return platformToyotaConnected
 	case strings.Contains(rawURL, "toyota-kyushu.com") && strings.Contains(rawURL, "career"):
 		return platformToyotaKyushu
-	case strings.Contains(rawURL, "jposting.net"):
+	case strings.Contains(rawURL, "jposting.net") || strings.Contains(rawURL, "jcareers.com"):
 		return platformJPosting
 	case strings.Contains(rawURL, "denso-create.jp/recruit"):
 		return platformDensoCreate
@@ -1843,6 +1843,11 @@ func parseJPostingBoard(rawURL string) jpostingBoardConfig {
 }
 
 func scrapeJPosting(client *http.Client, pageURL string) []JobListing {
+	// SSR variant: js03.jposting.net with direct HTML job list
+	if strings.Contains(pageURL, "js03.jposting.net") {
+		return scrapeJPostingSSR(client, pageURL)
+	}
+
 	cfg := parseJPostingBoard(pageURL)
 	slog.Info("jposting: fetching job list", "board", cfg.board)
 
@@ -2025,6 +2030,94 @@ func applyJPostingField(job *JobListing, label, value string) {
 			job.RawFields[label] = value
 		}
 	}
+}
+
+// scrapeJPostingSSR handles the server-side rendered jposting pages
+// (js03.jposting.net) where the job list is static HTML with links to detail pages.
+func scrapeJPostingSSR(client *http.Client, pageURL string) []JobListing {
+	// Fetch the list page (EUC-JP)
+	req, err := http.NewRequest("GET", pageURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		slog.Error("jposting-ssr: fetch error", "error", err)
+		return nil
+	}
+	defer resp.Body.Close()
+
+	reader, err := charset.NewReader(resp.Body, resp.Header.Get("Content-Type"))
+	if err != nil {
+		return nil
+	}
+	doc, err := goquery.NewDocumentFromReader(reader)
+	if err != nil {
+		return nil
+	}
+
+	// Collect job detail links: ?job_code=NNN
+	baseURL, _ := url.Parse(pageURL)
+	seen := map[string]bool{}
+	var detailURLs []string
+
+	// Track category from h3 headings
+	categories := map[string]string{} // detailURL -> category
+	currentCategory := ""
+
+	doc.Find("h3, a[href*='job_code']").Each(func(_ int, el *goquery.Selection) {
+		if goquery.NodeName(el) == "h3" {
+			currentCategory = cleanText(el.Text())
+			return
+		}
+		href, exists := el.Attr("href")
+		if !exists {
+			return
+		}
+		absURL := resolveURL(baseURL.String(), href)
+		if !seen[absURL] {
+			seen[absURL] = true
+			detailURLs = append(detailURLs, absURL)
+			categories[absURL] = currentCategory
+		}
+	})
+
+	slog.Info("jposting-ssr: found job links", "count", len(detailURLs))
+	if len(detailURLs) == 0 {
+		return nil
+	}
+
+	// Fetch detail pages concurrently
+	var (
+		mu   sync.Mutex
+		jobs []JobListing
+		sem  = make(chan struct{}, concurrency)
+		wg   sync.WaitGroup
+	)
+	for _, dURL := range detailURLs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(u string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			time.Sleep(delayBetween)
+
+			job := fetchJPostingDetail(client, u, pageURL)
+			if job == nil {
+				return
+			}
+			if job.Department == "" {
+				job.Department = categories[u]
+			}
+			mu.Lock()
+			jobs = append(jobs, *job)
+			mu.Unlock()
+		}(dURL)
+	}
+	wg.Wait()
+	return jobs
 }
 
 // jposting JSON structures
