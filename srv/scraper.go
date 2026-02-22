@@ -159,12 +159,20 @@ func fetchDocument(client *http.Client, targetURL string) (*goquery.Document, er
 
 var multiBlank = regexp.MustCompile(`\n{3,}`)
 
+var multiTab = regexp.MustCompile(`[\t ]{2,}`)
+
 func cleanText(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
+	// Collapse runs of tabs/spaces into a single space (preserving newlines)
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSpace(multiTab.ReplaceAllString(line, " "))
+	}
+	s = strings.Join(lines, "\n")
 	s = multiBlank.ReplaceAllString(s, "\n\n")
-	return s
+	return strings.TrimSpace(s)
 }
 
 // ---------------------------------------------------------------------------
