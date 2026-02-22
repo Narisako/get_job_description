@@ -109,7 +109,8 @@ func fetchDocument(client *http.Client, targetURL string) (*goquery.Document, er
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	// Some platforms (e.g. AXOL) return 404 but with valid HTML content.
+	if resp.StatusCode >= 500 {
 		return nil, fmt.Errorf("fetch %s: status %d", targetURL, resp.StatusCode)
 	}
 
@@ -1110,43 +1111,133 @@ func parseSNARGeneric(client *http.Client, doc *goquery.Document, pageURL string
 }
 
 // --- AXOL -----------------------------------------------------------------
+//
+// AXOL (axol.jp) job listing pages embed full details inline.
+// Structure per job:
+//   .job__offer__wrap  — container
+//     .jsAxolJob_title  — title
+//     .job__offer__detail__item (repeated)
+//       .job__offer__detail__title — field label
+//       .job__offer__detail__text  — field value
+// Pagination: ?page=N in URL
 
 func scrapeAXOL(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
-	if jobs := parseJSONLD(doc, pageURL); len(jobs) > 0 {
+	// Try the AXOL inline list parser first.
+	jobs := parseAXOLInline(doc, pageURL)
+
+	// Handle pagination: fetch subsequent pages.
+	if len(jobs) > 0 {
+		for page := 2; page <= 30; page++ {
+			nextURL := buildAXOLPageURL(pageURL, page)
+			time.Sleep(delayBetween)
+			nextDoc, err := fetchDocument(client, nextURL)
+			if err != nil {
+				slog.Warn("axol: pagination fetch failed", "page", page, "error", err)
+				break
+			}
+			pageJobs := parseAXOLInline(nextDoc, pageURL)
+			if len(pageJobs) == 0 {
+				break
+			}
+			// Detect duplicate page (AXOL returns last page for out-of-range)
+			if pageJobs[0].Title == jobs[len(jobs)-1].Title ||
+				pageJobs[0].Title == jobs[0].Title {
+				break
+			}
+			jobs = append(jobs, pageJobs...)
+			// Check if this page had pagination link to next
+			hasNext := false
+			nextDoc.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
+				href, _ := a.Attr("href")
+				if strings.Contains(href, fmt.Sprintf("page=%d", page+1)) {
+					hasNext = true
+				}
+			})
+			if !hasNext {
+				break
+			}
+		}
+		slog.Info("axol: total jobs scraped", "count", len(jobs))
 		return jobs
 	}
 
-	links := collectJobLinks(doc, pageURL, []string{
-		`a[href*="job"]`,
-		`a[href*="detail"]`,
-		`.job-list a`,
-	})
-	if len(links) > 0 {
-		return fetchDetailPages(client, links, parseAXOLDetail)
-	}
-
-	return parseAXOLDetail(doc, pageURL)
-}
-
-func parseAXOLDetail(doc *goquery.Document, pageURL string) []JobListing {
+	// Fallback: JSON-LD / generic
 	if jobs := parseJSONLD(doc, pageURL); len(jobs) > 0 {
 		return jobs
 	}
-
-	// AXOL uses th/td and dt/dd.
-	jobs := parseTableRows(doc, pageURL)
+	jobs = parseTableRows(doc, pageURL)
 	if len(jobs) == 0 {
 		jobs = parseDefinitionLists(doc, pageURL)
 	}
-	for i := range jobs {
-		if jobs[i].Title == "" {
-			jobs[i].Title = extractHeadingTitle(doc)
+	return jobs
+}
+
+func buildAXOLPageURL(baseURL string, page int) string {
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return baseURL
+	}
+	q := parsed.Query()
+	q.Set("page", fmt.Sprintf("%d", page))
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
+}
+
+func parseAXOLInline(doc *goquery.Document, pageURL string) []JobListing {
+	var jobs []JobListing
+
+	doc.Find(".job__offer__box__wrap").Each(func(_ int, block *goquery.Selection) {
+		job := JobListing{URL: pageURL, RawFields: make(map[string]string)}
+
+		// Title
+		job.Title = cleanText(block.Find(".jsAxolJob_title").First().Text())
+		if job.Title == "" {
+			job.Title = cleanText(block.Find(".job__offer__title__text").First().Text())
 		}
-	}
-	if len(jobs) > 0 {
-		return jobs
-	}
-	return nil
+
+		// Detail fields
+		block.Find(".job__offer__detail__item").Each(func(_ int, item *goquery.Selection) {
+			label := cleanText(item.Find(".job__offer__detail__title").First().Text())
+			// Get HTML content and strip tags for value
+			valueHTML, _ := item.Find(".job__offer__detail__text").First().Html()
+			value := cleanText(stripHTML(valueHTML))
+			if label == "" || value == "" {
+				return
+			}
+
+			switch {
+			case containsAny(label, "仕事の内容（概要", "業務内容", "職務内容", "仕事内容"):
+				job.Description = appendValue(job.Description, value)
+			case containsAny(label, "必要スキル", "応募資格", "必須", "歓迎", "優遍"):
+				job.Requirements = appendValue(job.Requirements, "["+label+"] "+value)
+			case containsAny(label, "勤務地", "就業場所"):
+				job.Location = appendValue(job.Location, value)
+			case containsAny(label, "雇用形態"):
+				job.EmploymentType = value
+			case label == "配属先　部署" || label == "配属先部署" || label == "部署" || label == "部門":
+				job.Department = appendValue(job.Department, value)
+			case containsAny(label, "想定年収", "月給", "給与", "年収"):
+				job.Salary = appendValue(job.Salary, "["+label+"] "+value)
+			case containsAny(label, "求人カテゴリー"):
+				if job.Department == "" {
+					job.Department = value
+				} else {
+					job.RawFields[label] = value
+				}
+			default:
+				job.RawFields[label] = value
+			}
+		})
+
+		if len(job.RawFields) == 0 {
+			job.RawFields = nil
+		}
+		if job.Title != "" {
+			jobs = append(jobs, job)
+		}
+	})
+
+	return jobs
 }
 
 // --- Lever ----------------------------------------------------------------
