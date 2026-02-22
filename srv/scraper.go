@@ -71,8 +71,22 @@ func detectPlatform(rawURL string) platform {
 	case strings.Contains(rawURL, "greenhouse.io"):
 		return platformGreenhouse
 	default:
+		// Check if the page uses Lever API (e.g., woven.toyota)
 		return platformGeneric
 	}
+}
+
+// leverBoardMappings maps custom domains to Lever board slugs.
+var leverBoardMappings = map[string]leverBoardConfig{
+	"woven.toyota": {
+		board: "woven-by-toyota",
+		params: "location=%E6%84%9B%E7%9F%A5%E7%9C%8C%E5%90%8D%E5%8F%A4%E5%B1%8B%E5%B8%82&location=%E6%9D%B1%E4%BA%AC%E9%83%BD%E4%B8%AD%E5%A4%AE%E5%8C%BA&location=%E9%9D%99%E5%B2%A1%E7%9C%8C%E8%A3%BE%E9%87%8E%E5%B8%82",
+	},
+}
+
+type leverBoardConfig struct {
+	board  string
+	params string // extra query params
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,6 +1316,102 @@ func parseLeverDetail(doc *goquery.Document, pageURL string) []JobListing {
 	return []JobListing{job}
 }
 
+// fetchLeverAPI fetches jobs from the Lever public API.
+func fetchLeverAPI(client *http.Client, board, extraParams, pageURL string) []JobListing {
+	apiURL := fmt.Sprintf("https://api.lever.co/v0/postings/%s?mode=json", board)
+	if extraParams != "" {
+		apiURL += "&" + extraParams
+	}
+
+	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+	if err != nil {
+		slog.Warn("lever api: build request", "error", err)
+		return nil
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		slog.Warn("lever api: fetch", "error", err)
+		return nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		slog.Warn("lever api: status", "status", resp.StatusCode)
+		return nil
+	}
+
+	var postings []leverPosting
+	if err := json.NewDecoder(resp.Body).Decode(&postings); err != nil {
+		slog.Warn("lever api: decode", "error", err)
+		return nil
+	}
+
+	var jobs []JobListing
+	for _, p := range postings {
+		job := JobListing{
+			Title:          cleanText(p.Text),
+			Description:    cleanText(stripHTML(p.DescriptionPlain)),
+			Location:       p.Categories.Location,
+			Department:     p.Categories.Team,
+			EmploymentType: p.Categories.Commitment,
+			URL:            p.HostedURL,
+			RawFields:      make(map[string]string),
+		}
+
+		// Parse structured lists (業務内容, 必須条件, 歓迎条件, etc.)
+		for _, list := range p.Lists {
+			listTitle := cleanText(list.Text)
+			listContent := cleanText(stripHTML(list.Content))
+			if listContent == "" {
+				continue
+			}
+			switch {
+			case containsAny(listTitle, "業務内容", "仕事内容", "職務内容", "Responsibilities", "What you"):
+				job.Description = listContent
+			case containsAny(listTitle, "必須", "応募資格", "Requirements", "Must", "Minimum"):
+				job.Requirements = appendValue(job.Requirements, "[" + listTitle + "] " + listContent)
+			case containsAny(listTitle, "歓迎", "Nice", "Preferred", "Want", "Plus"):
+				job.Requirements = appendValue(job.Requirements, "[" + listTitle + "] " + listContent)
+			default:
+				job.RawFields[listTitle] = listContent
+			}
+		}
+
+		// Additional info
+		if p.AdditionalPlain != "" {
+			job.RawFields["その他"] = cleanText(stripHTML(p.AdditionalPlain))
+		}
+
+		if len(job.RawFields) == 0 {
+			job.RawFields = nil
+		}
+		jobs = append(jobs, job)
+	}
+
+	slog.Info("lever api: fetched jobs", "count", len(jobs), "board", board)
+	return jobs
+}
+
+type leverPosting struct {
+	Text               string `json:"text"`
+	Description        string `json:"description"`
+	DescriptionPlain   string `json:"descriptionPlain"`
+	AdditionalPlain    string `json:"additionalPlain"`
+	HostedURL          string `json:"hostedUrl"`
+	Categories         struct {
+		Commitment string `json:"commitment"`
+		Department string `json:"department"`
+		Location   string `json:"location"`
+		Team       string `json:"team"`
+	} `json:"categories"`
+	Lists []struct {
+		Text    string `json:"text"`
+		Content string `json:"content"`
+	} `json:"lists"`
+}
+
 // --- Greenhouse -----------------------------------------------------------
 
 func scrapeGreenhouse(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
@@ -1452,6 +1562,15 @@ func parseGreenhouseDetail(doc *goquery.Document, pageURL string) []JobListing {
 // ---------------------------------------------------------------------------
 
 func scrapeGeneric(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
+	// 0. Check if this domain maps to a known Lever board
+	if parsed, err := url.Parse(pageURL); err == nil {
+		if cfg, ok := leverBoardMappings[parsed.Host]; ok {
+			if jobs := fetchLeverAPI(client, cfg.board, cfg.params, pageURL); len(jobs) > 0 {
+				return jobs
+			}
+		}
+	}
+
 	// 1. JSON-LD
 	if jobs := parseJSONLD(doc, pageURL); len(jobs) > 0 {
 		return jobs
