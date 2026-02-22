@@ -615,7 +615,17 @@ func parseHRMOSDetail(doc *goquery.Document, pageURL string) []JobListing {
 
 func scrapeSNAR(client *http.Client, doc *goquery.Document, pageURL string) []JobListing {
 	// Try SNAR repeater-based list first.
-	if jobs := parseSNARRepeater(doc, pageURL); len(jobs) > 0 {
+	jobs := parseSNARRepeater(doc, pageURL)
+	if len(jobs) > 0 {
+		// Collect PostBack targets for detail pages
+		targets := collectSNARPostBackTargets(doc)
+		if len(targets) > 0 {
+			// Extract ASP.NET form fields for PostBack
+			formFields := extractASPNetFormFields(doc)
+			slog.Info("snar: fetching detail pages via PostBack",
+				"jobs", len(jobs), "targets", len(targets))
+			fetchSNARDetails(client, pageURL, formFields, targets, jobs)
+		}
 		return jobs
 	}
 
@@ -713,6 +723,212 @@ func parseSNARRepeater(doc *goquery.Document, pageURL string) []JobListing {
 	})
 
 	return jobs
+}
+
+// ---------------------------------------------------------------------------
+// SNAR PostBack detail fetching
+// ---------------------------------------------------------------------------
+
+// collectSNARPostBackTargets finds all __doPostBack targets for job titles.
+func collectSNARPostBackTargets(doc *goquery.Document) []string {
+	var targets []string
+	// goquery unescapes &#39; to ' so match actual single quotes.
+	// Pattern: javascript:__doPostBack('rpt_GroupItem$ctl00$lkb_Title','')
+	re := regexp.MustCompile(`__doPostBack\('(rpt_GroupItem\$ctl\d+\$lkb_Title)'`)
+	doc.Find("h3.tit a, h3 a").Each(func(_ int, a *goquery.Selection) {
+		href, exists := a.Attr("href")
+		if !exists {
+			return
+		}
+		matches := re.FindStringSubmatch(href)
+		if len(matches) >= 2 {
+			targets = append(targets, matches[1])
+		}
+	})
+	return targets
+}
+
+// extractASPNetFormFields extracts hidden form fields needed for PostBack.
+func extractASPNetFormFields(doc *goquery.Document) map[string]string {
+	fields := make(map[string]string)
+	doc.Find("input[type=hidden]").Each(func(_ int, s *goquery.Selection) {
+		name, _ := s.Attr("name")
+		value, _ := s.Attr("value")
+		if name != "" {
+			fields[name] = value
+		}
+	})
+	return fields
+}
+
+// fetchSNARDetails fetches detail pages for each job via PostBack
+// and enriches the job listings with 業務内容, 応募資格, etc.
+func fetchSNARDetails(
+	client *http.Client,
+	pageURL string,
+	formFields map[string]string,
+	targets []string,
+	jobs []JobListing,
+) {
+	if len(targets) != len(jobs) {
+		slog.Warn("snar: target/job count mismatch",
+			"targets", len(targets), "jobs", len(jobs))
+	}
+
+	type detailResult struct {
+		index int
+		data  snarDetailData
+		err   error
+	}
+
+	results := make(chan detailResult, len(targets))
+	sem := make(chan struct{}, concurrency)
+
+	for i, target := range targets {
+		if i >= len(jobs) {
+			break
+		}
+		go func(idx int, eventTarget string) {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			// Add delay between requests
+			if idx > 0 {
+				time.Sleep(delayBetween)
+			}
+
+			data, err := fetchSNARDetailPage(client, pageURL, formFields, eventTarget)
+			results <- detailResult{index: idx, data: data, err: err}
+		}(i, target)
+	}
+
+	// Collect results
+	for range targets {
+		if len(results) == 0 && len(targets) > len(jobs) {
+			break
+		}
+		select {
+		case r := <-results:
+			if r.err != nil {
+				slog.Warn("snar: detail fetch failed", "index", r.index, "error", r.err)
+				continue
+			}
+			if r.index < len(jobs) {
+				applySNARDetail(&jobs[r.index], r.data)
+			}
+		case <-time.After(60 * time.Second):
+			slog.Warn("snar: timeout waiting for detail results")
+			return
+		}
+	}
+}
+
+type snarDetailData struct {
+	sections map[string]string // h4 title -> content text
+}
+
+func fetchSNARDetailPage(
+	client *http.Client,
+	pageURL string,
+	formFields map[string]string,
+	eventTarget string,
+) (snarDetailData, error) {
+	// Build form data
+	formData := url.Values{}
+	for k, v := range formFields {
+		formData.Set(k, v)
+	}
+	formData.Set("__EVENTTARGET", eventTarget)
+	formData.Set("__EVENTARGUMENT", "")
+
+	req, err := http.NewRequest(http.MethodPost, pageURL, strings.NewReader(formData.Encode()))
+	if err != nil {
+		return snarDetailData{}, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept-Language", "ja,en;q=0.9")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return snarDetailData{}, fmt.Errorf("post: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return snarDetailData{}, fmt.Errorf("status %d", resp.StatusCode)
+	}
+
+	utfReader, err := charset.NewReader(resp.Body, resp.Header.Get("Content-Type"))
+	if err != nil {
+		return snarDetailData{}, fmt.Errorf("charset: %w", err)
+	}
+
+	doc, err := goquery.NewDocumentFromReader(utfReader)
+	if err != nil {
+		return snarDetailData{}, fmt.Errorf("parse: %w", err)
+	}
+
+	data := snarDetailData{sections: make(map[string]string)}
+
+	// Parse rpt_Custom sections: <div id="rpt_Custom_pnl_Custom_N"> > <h4> + <p>
+	doc.Find(`div[id^="rpt_Custom_pnl_Custom_"]`).Each(func(_ int, div *goquery.Selection) {
+		title := cleanText(div.Find("h4").First().Text())
+		if title == "" {
+			return
+		}
+		// Get all text content after h4, stripping HTML
+		content := cleanText(stripHTML(div.Find("h4").First().NextAll().Text()))
+		if content == "" {
+			// Fallback: get the <p> content
+			var parts []string
+			div.Find("p").Each(func(_ int, p *goquery.Selection) {
+				t := cleanText(p.Text())
+				if t != "" {
+					parts = append(parts, t)
+				}
+			})
+			content = strings.Join(parts, "\n")
+		}
+		if content != "" {
+			data.sections[title] = content
+		}
+	})
+
+	return data, nil
+}
+
+// applySNARDetail enriches a JobListing with detail data.
+func applySNARDetail(job *JobListing, data snarDetailData) {
+	if job.RawFields == nil {
+		job.RawFields = make(map[string]string)
+	}
+	for title, content := range data.sections {
+		switch {
+		case containsAny(title, "業務内容", "仕事内容", "職務内容"):
+			job.Description = content
+		case containsAny(title, "応募資格", "必須要件", "求める人材"):
+			job.Requirements = content
+		case containsAny(title, "待遍", "給与", "年収", "報酬"):
+			if job.Salary == "" {
+				job.Salary = content
+			} else {
+				job.RawFields[title] = content
+			}
+		case containsAny(title, "勤務形態", "雇用形態"):
+			if job.EmploymentType == "" {
+				job.EmploymentType = content
+			} else {
+				job.RawFields[title] = content
+			}
+		default:
+			job.RawFields[title] = content
+		}
+	}
+	if len(job.RawFields) == 0 {
+		job.RawFields = nil
+	}
 }
 
 // containsAny checks if s contains any of the given substrings.
